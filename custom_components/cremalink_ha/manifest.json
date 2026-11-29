@@ -14,7 +14,7 @@
     "aioecam"
   ],
   "requirements": [
-    "aioecam==0.1.9"
+    "aioecam==0.1.10"
   ],
-  "version": "0.3.15"
+  "version": "0.3.16"
 }

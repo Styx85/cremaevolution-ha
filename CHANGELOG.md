@@ -4,6 +4,17 @@ Newest first. Release notes with downloads are on the
 [releases page](https://github.com/Styx85/cremaevolution-ha/releases); versions
 before 0.3 are listed there only.
 
+## 0.3.16: Gentler on a hung Wi-Fi module
+
+Uses aioecam 0.1.10.
+
+- When the machine's Wi-Fi module hangs so that it still accepts the LAN
+  registration but never fetches commands (seen for 36 hours, see
+  [#43](https://github.com/Styx85/cremaevolution-ha/issues/43)), the
+  integration now waits 1–60 seconds between attempts instead of
+  registering again every 10–25 seconds. A power cycle of the machine is
+  still the only fix for the hang itself.
+
 ## 0.3.15: Diagnostics say which sign-in worked
 
 Uses aioecam 0.1.9.
