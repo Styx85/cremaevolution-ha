@@ -107,6 +107,12 @@ async def test_settings_poll_faster_while_awake(hass: HomeAssistant, machine: Fa
     machine.settings[0x3E] = 1  # changed at the display
     await settings.async_refresh()
     await hass.async_block_till_done()
+    # Just woke up: the read waits until the machine has been quiet for a while.
+    assert settings.settle_reads_skipped >= 1
+    assert hass.states.get(_select(hass, entry, "setting_auto_off")).state != "30_min"
+    entry.runtime_data.coordinator._active_at = None  # SETTLE_SECONDS later
+    await settings.async_refresh()
+    await hass.async_block_till_done()
     assert hass.states.get(_select(hass, entry, "setting_auto_off")).state == "30_min"
 
 
@@ -263,6 +269,11 @@ async def test_waking_up_switches_settings_to_fast_polling_at_once(
     machine.settings[0x3E] = 1  # will be changed at the display after waking
     await _power_on(hass, entry, machine)  # no manual settings refresh
     await _eventually(lambda: settings.update_interval == SETTINGS_INTERVAL_AWAKE)
+    # The round at the wake-up is skipped until the machine settled; the next
+    # one (a minute later) reads.
+    await _eventually(lambda: settings.settle_reads_skipped >= 1)
+    entry.runtime_data.coordinator._active_at = None
+    await settings.async_refresh()
     await _eventually(lambda: sum(1 for f in machine.received if f.opcode == 0x95) > reads_before)
     await _eventually(lambda: (settings.data or {}).get("auto_off") == 1)
 

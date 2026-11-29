@@ -192,3 +192,36 @@ async def test_first_settings_read_happens_even_when_busy(hass: HomeAssistant) -
     settings = SettingsCoordinator(hass, device)
     await settings.async_refresh()
     assert device.read_setting.await_count == 1
+
+
+async def test_settings_retry_once_only_when_the_request_was_fetched(
+    hass: HomeAssistant, monkeypatch: Any
+) -> None:
+    from aioecam.exceptions import CommandTimeout, NotFetched
+
+    from custom_components.cremalink_ha import settings_coordinator
+
+    monkeypatch.setattr(settings_coordinator, "RETRY_PAUSE_SECONDS", 0)
+    device = _device(AWAKE)
+    device.available = True
+    device.profile.settings = {"auto_off": None, "water_hardness": None}
+    settings = SettingsCoordinator(hass, device)
+
+    # Fetched but unanswered: one retry, which answers.
+    device.read_setting = AsyncMock(side_effect=[CommandTimeout("no answer"), 2, 4])
+    await settings.async_refresh()
+    assert settings.data == {"auto_off": 2, "water_hardness": 4}
+    assert settings.retried_reads == 1
+
+    # Twice unanswered: no further retries in that round.
+    device.read_setting = AsyncMock(
+        side_effect=[CommandTimeout("a"), CommandTimeout("b"), CommandTimeout("c")]
+    )
+    await settings.async_refresh()
+    assert device.read_setting.await_count == 3  # 2 for auto_off, 1 for water_hardness
+    assert settings.data == {"auto_off": 2, "water_hardness": 4}  # last values kept
+
+    # Not fetched by the module: retrying would not help.
+    device.read_setting = AsyncMock(side_effect=NotFetched("did not fetch"))
+    await settings.async_refresh()
+    assert device.read_setting.await_count == 2  # once per setting

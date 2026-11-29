@@ -4,6 +4,28 @@ Newest first. Release notes with downloads are on the
 [releases page](https://github.com/Styx85/cremaevolution-ha/releases); versions
 before 0.3 are listed there only.
 
+## 0.3.17: Fewer requests to the machine
+
+Uses aioecam 0.1.11.
+
+- While the machine is on, most polls now only read its state; a monitor
+  request goes out every 10 seconds instead of every 2 seconds. Every
+  request makes the Wi-Fi module open a connection to the De'Longhi cloud
+  ([#36](https://github.com/Styx85/cremaevolution-ha/issues/36)). With
+  the module online, changes still show within a few seconds. Without
+  internet access for the machine they show within 10 seconds.
+- Settings and statistics requests run one at a time, and no monitor
+  request is sent while one of them is running.
+- Settings and statistics are read only once the machine has been quiet for
+  30 seconds after waking up or making a drink, and a settings read that
+  gets no answer is tried once more. Right after waking up the machine often
+  did not answer.
+- A Wi-Fi module that accepts the LAN registration but never fetches
+  commands ([#43](https://github.com/Styx85/cremaevolution-ha/issues/43))
+  no longer counts as connected, and the pause between attempts grows up
+  to 10 minutes. The diagnostics count such attempts as
+  `unpolled_sessions`.
+
 ## 0.3.16: Gentler on a hung Wi-Fi module
 
 Uses aioecam 0.1.10.
