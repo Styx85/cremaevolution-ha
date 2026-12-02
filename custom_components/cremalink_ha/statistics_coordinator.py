@@ -67,6 +67,8 @@ class StatisticsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._read_at = -1  # _awake_seen when the last complete standby read began
         self._force = False
         self.standby_reads_skipped = 0
+        self.settle_reads_skipped = 0
+        self._status: Any = None
 
     def _standby(self) -> bool:
         state = self.device.state
@@ -74,6 +76,7 @@ class StatisticsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     def follow(self, status: DataUpdateCoordinator[Any]) -> Callable[[], None]:
         """Mark the counters stale whenever the machine is seen awake."""
+        self._status = status
 
         @callback
         def _status_changed() -> None:
@@ -130,6 +133,11 @@ class StatisticsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         began = self._awake_seen
         if standby and self.data and self._read_at == began and not self._force:
             self.standby_reads_skipped += 1
+            return self.data
+        settled = getattr(self._status, "settled", None)
+        if not standby and self.data and not self._force and settled and not settled():
+            # Right after waking up or a brew; the next round reads them.
+            self.settle_reads_skipped += 1
             return self.data
         try:
             snapshot = await self.device.read_statistics(progress=self._on_progress)

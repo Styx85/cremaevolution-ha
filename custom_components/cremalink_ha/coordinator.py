@@ -1,25 +1,27 @@
 """Machine state coordinator.
 
 The machine does not reliably push changes, so the coordinator polls: fast
-while the machine is awake, slow in standby. While awake each poll is an
-explicit monitor request (0x75) that waits for a fresh frame: with its
-internet access blocked the Wi-Fi module published no state changes at all,
-and a plain read kept returning the frame from before a wake-up (measured
-2026-10-19). Pushes that do arrive are applied immediately.
+while the machine is awake, slow in standby. A monitor request (0x75) waits
+for a fresh frame: with its internet access blocked the Wi-Fi module
+published no state changes at all, and a plain read kept returning the frame
+from before a wake-up (measured 2026-10-19). Pushes that do arrive are
+applied immediately.
 
-In standby the coordinator reads the monitor property plainly and sends a
-monitor request only every few minutes, after a command and after the LAN
-session was set up again. Every monitor request is a write to the module,
-and the module opens a new TLS connection to the Ayla cloud for each write
-(about 2,300 a day at one request per 30 s, issue #36); plain reads stay on
-the LAN. While the module reaches the cloud, a plain read showed switching on
-at the panel within 3 s (measured 2026-11-21). Without internet access it
-does not, so the occasional monitor request remains the fallback there.
+Every monitor request is a write to the module, and the module opens a new
+TLS connection to the Ayla cloud for each write (about 2,300 a day at one
+request per 30 s, issue #36); plain reads stay on the LAN. While the module
+reaches the cloud, a plain read showed switching on at the panel within 3 s
+(measured 2026-11-21). So most polls are plain reads: a monitor request goes
+out every 10 s while awake and every few minutes in standby, after a command
+and after the LAN session was set up again. Without internet access the
+occasional request is what keeps the state current. No monitor request goes
+out while a settings or statistics exchange is running.
 """
 
 from __future__ import annotations
 
 import logging
+import time
 from datetime import timedelta
 
 from aioecam.device import EcamDevice
@@ -38,8 +40,17 @@ _LOGGER = logging.getLogger(__name__)
 
 SCAN_INTERVAL_AWAKE = timedelta(seconds=2)
 SCAN_INTERVAL_STANDBY = timedelta(seconds=30)
-# In standby, polls between these monitor requests are plain reads.
+# Polls between these monitor requests are plain reads. While the module
+# reaches the cloud a plain read is as fresh as a request; without internet
+# the request is what makes the machine publish a new frame.
+AWAKE_MONITOR_REQUEST_INTERVAL = timedelta(seconds=10)
 STANDBY_MONITOR_REQUEST_INTERVAL = timedelta(minutes=5)
+# Right after waking up or a brew the machine often drops settings requests;
+# other requests wait this long after the last activity.
+SETTLE_SECONDS = 30.0
+# A due monitor request waits for a running settings/statistics exchange at
+# most this long, so a slow or unanswered exchange cannot starve the state.
+MAX_MONITOR_REQUEST_DEFERRAL = timedelta(seconds=30)
 # Cloud mode: the cloud link polls by itself and pushes changes; this is only
 # a slow safety read.
 SCAN_INTERVAL_CLOUD = timedelta(minutes=5)
@@ -62,6 +73,10 @@ class EcamCoordinator(DataUpdateCoordinator[MonitorView]):
         self.monitor_consecutive_failures = 0
         self.monitor_requests = 0
         self.plain_reads = 0
+        self.monitor_requests_deferred = 0
+        self._deferring = False
+        # time.monotonic() of the last wake-up or busy state; None: none seen.
+        self._active_at: float | None = None
         # None: the next poll sends a monitor request whatever the state.
         self._last_monitor_request = None
         self._unsubscribe = device.subscribe(self._on_push)
@@ -73,7 +88,17 @@ class EcamCoordinator(DataUpdateCoordinator[MonitorView]):
             # LAN: after a new registration the frame may be stale.
             self._unsubscribe_link = on_state(self._on_link_state)
 
+    def settled(self) -> bool:
+        """No wake-up or busy state within the last SETTLE_SECONDS."""
+        return self._active_at is None or time.monotonic() - self._active_at >= SETTLE_SECONDS
+
+    def _note_activity(self, state: MachineState) -> None:
+        woke = state.status != 0 and (self.data is None or self.data.state.status == 0)
+        if woke or self.device.profile.is_busy(state):
+            self._active_at = time.monotonic()
+
     def _view(self, state: MachineState) -> MonitorView:
+        self._note_activity(state)
         view = MonitorView(state=state, profile=self.device.profile, received_at=dt_util.utcnow())
         if self.cloud:
             self.update_interval = SCAN_INTERVAL_CLOUD
@@ -98,9 +123,22 @@ class EcamCoordinator(DataUpdateCoordinator[MonitorView]):
     def _needs_monitor_request(self) -> bool:
         if self.cloud or self.data is None or self._last_monitor_request is None:
             return True
-        if self.data.state.status != 0:
-            return True
-        return dt_util.utcnow() - self._last_monitor_request >= STANDBY_MONITOR_REQUEST_INTERVAL
+        interval = (
+            STANDBY_MONITOR_REQUEST_INTERVAL
+            if self.data.state.status == 0
+            else AWAKE_MONITOR_REQUEST_INTERVAL
+        )
+        since = dt_util.utcnow() - self._last_monitor_request
+        if since < interval:
+            return False
+        if self.device.exchange_in_progress and since < interval + MAX_MONITOR_REQUEST_DEFERRAL:
+            # Settings or statistics are on the same request property just now.
+            if not self._deferring:
+                self._deferring = True
+                self.monitor_requests_deferred += 1
+            return False
+        self._deferring = False
+        return True
 
     @callback
     def _on_link_state(self, state: LinkState) -> None:

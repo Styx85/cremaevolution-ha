@@ -12,7 +12,11 @@ from homeassistant.helpers import entity_registry as er
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.cremalink_ha.const import DOMAIN
-from custom_components.cremalink_ha.coordinator import STANDBY_MONITOR_REQUEST_INTERVAL
+from custom_components.cremalink_ha.coordinator import (
+    AWAKE_MONITOR_REQUEST_INTERVAL,
+    MAX_MONITOR_REQUEST_DEFERRAL,
+    STANDBY_MONITOR_REQUEST_INTERVAL,
+)
 from tests.conftest import V2_DATA
 from tests.fakes.fake_machine import FakeMachine
 
@@ -211,8 +215,11 @@ async def test_offline_module_state_follows_via_monitor_requests(
     await hass.async_block_till_done()
     assert hass.states.get(switch).state == "off"
     assert machine.monitor_requests == requests
-    # Once the standby interval has passed, the next poll asks again.
-    coordinator._last_monitor_request -= STANDBY_MONITOR_REQUEST_INTERVAL
+    # Once the standby interval has passed, the next poll asks again (unless a
+    # settings or statistics exchange is running; then the one after).
+    coordinator._last_monitor_request -= (
+        STANDBY_MONITOR_REQUEST_INTERVAL + MAX_MONITOR_REQUEST_DEFERRAL
+    )
     await coordinator.async_refresh()
     await hass.async_block_till_done()
     assert hass.states.get(switch).state == "on"
@@ -238,6 +245,29 @@ async def test_standby_polls_read_without_writing(
     await hass.async_block_till_done()
     assert hass.states.get(switch).state == "on"
     assert machine.monitor_requests == requests
+
+
+async def test_awake_polls_mostly_read(hass: HomeAssistant, machine: FakeMachine) -> None:
+    # While awake a monitor request only every 10 s; with the cloud reachable
+    # plain reads keep the state current, and every request costs a TLS connection.
+    entry = await _setup(hass)
+    coordinator = entry.runtime_data.coordinator
+    device = entry.runtime_data.device
+    await machine._set(7)
+    await coordinator.async_request_fresh_state()  # e.g. after a command
+    await hass.async_block_till_done()
+    requests, reads = machine.monitor_requests, coordinator.plain_reads
+    for _ in range(3):
+        await coordinator.async_refresh()
+    assert machine.monitor_requests == requests
+    assert coordinator.plain_reads == reads + 3
+    coordinator._last_monitor_request -= AWAKE_MONITOR_REQUEST_INTERVAL
+    async with device._exchange_lock:  # a settings/statistics exchange is running
+        await coordinator.async_refresh()
+        assert machine.monitor_requests == requests  # deferred ...
+        coordinator._last_monitor_request -= MAX_MONITOR_REQUEST_DEFERRAL
+        await coordinator.async_refresh()  # ... but not for longer than 30 s
+    assert machine.monitor_requests == requests + 1
 
 
 async def test_fresh_state_after_a_command_asks_in_standby(

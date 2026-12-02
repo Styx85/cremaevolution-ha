@@ -45,6 +45,8 @@ async def async_get_config_entry_diagnostics(
             if settings.update_interval else None,
             "standby_reads_skipped": settings.standby_reads_skipped,
             "busy_reads_skipped": settings.busy_reads_skipped,
+            "settle_reads_skipped": settings.settle_reads_skipped,
+            "retried_reads": settings.retried_reads,
         },
         "identity": {
             "transport": "ayla_lan",
@@ -76,6 +78,8 @@ async def async_get_config_entry_diagnostics(
             "consecutive_query_failures": runtime.coordinator.monitor_consecutive_failures,
             "monitor_requests": runtime.coordinator.monitor_requests,
             "plain_reads": runtime.coordinator.plain_reads,
+            "monitor_requests_deferred": runtime.coordinator.monitor_requests_deferred,
+            "settled": runtime.coordinator.settled(),
             "semantics": "receipt/query success does not prove new machine state; standby may cache",
         },
         "recipe_catalog": device.catalog.snapshot(),
@@ -105,6 +109,7 @@ async def async_get_config_entry_diagnostics(
             "unknown_count": len(statistics.data.get("unknown", {})),
             "snapshot_fetched_at": statistics.data.get("snapshot_fetched_at"),
             "standby_reads_skipped": statistics.standby_reads_skipped,
+            "settle_reads_skipped": statistics.settle_reads_skipped,
         },
     }
 

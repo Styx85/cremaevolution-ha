@@ -16,7 +16,7 @@ from collections.abc import Callable
 from datetime import timedelta
 
 from aioecam.device import EcamDevice
-from aioecam.exceptions import EcamError
+from aioecam.exceptions import CommandTimeout, EcamError, NotFetched
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.update_coordinator import (
     DataUpdateCoordinator,
@@ -24,6 +24,7 @@ from homeassistant.helpers.update_coordinator import (
 )
 
 from .const import DOMAIN
+from .coordinator import EcamCoordinator
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -35,6 +36,11 @@ _LOGGER = logging.getLogger(__name__)
 # answer" timeouts a day), so those rounds are skipped too.
 SETTINGS_INTERVAL_AWAKE = timedelta(seconds=60)
 SETTINGS_INTERVAL_STANDBY = timedelta(minutes=15)
+# Right after waking up or a brew the machine dropped settings reads that had
+# no other request in the way (2026-11-23..26, mostly 06:00-07:00), so the
+# first read waits until the machine has been quiet for a while, and a read
+# that gets no answer is tried once more after a short pause.
+RETRY_PAUSE_SECONDS = 3.0
 
 
 def settings_supported(device: EcamDevice) -> bool:
@@ -58,6 +64,9 @@ class SettingsCoordinator(DataUpdateCoordinator[dict[str, int | None]]):
         self._read_at = -1  # _awake_seen when the last complete standby read began
         self.standby_reads_skipped = 0
         self.busy_reads_skipped = 0
+        self.settle_reads_skipped = 0
+        self.retried_reads = 0
+        self._status: EcamCoordinator | None = None
 
     def _awake(self) -> bool:
         state = self.device.state
@@ -70,12 +79,15 @@ class SettingsCoordinator(DataUpdateCoordinator[dict[str, int | None]]):
     def _adjust_interval(self) -> None:
         self.update_interval = SETTINGS_INTERVAL_AWAKE if self._awake() else SETTINGS_INTERVAL_STANDBY
 
-    def follow(self, status: DataUpdateCoordinator) -> Callable[[], None]:
+    def follow(self, status: EcamCoordinator) -> Callable[[], None]:
         """Switch to the fast interval as soon as the machine wakes up.
 
         Without this the next standby poll could be up to 15 minutes away
-        (Codex review A7). Returns the listener remover for unload.
+        (Codex review A7). A round right after waking up is skipped until the
+        machine settled; the next one, a minute later, reads. Returns the
+        listener remover for unload.
         """
+        self._status = status
 
         @callback
         def _status_changed() -> None:
@@ -88,6 +100,9 @@ class SettingsCoordinator(DataUpdateCoordinator[dict[str, int | None]]):
             self._was_awake = awake
 
         return status.async_add_listener(_status_changed)
+
+    def _settled(self) -> bool:
+        return self._status is None or self._status.settled()
 
     async def _async_update_data(self) -> dict[str, int | None]:
         async with self._lock:
@@ -103,12 +118,19 @@ class SettingsCoordinator(DataUpdateCoordinator[dict[str, int | None]]):
         if self.data is not None and self.device.is_busy():
             self.busy_reads_skipped += 1
             return self.data
+        if self.data is not None and not standby and not self._settled():
+            self.settle_reads_skipped += 1
+            return self.data
         values: dict[str, int | None] = dict(self.data or {})
         errors = []
+        retry = True
         for key in self.device.profile.settings:
             try:
-                values[key] = await self.device.read_setting(key)
+                values[key] = await self._read(key, retry=retry)
             except EcamError as err:
+                # One retry per round: a machine that ignores two in a row will
+                # not answer the next setting either, and writes wait behind us.
+                retry = False
                 # Keep the last known value: a busy machine may skip one read.
                 errors.append(f"{key}: {err}")
                 values.setdefault(key, None)
@@ -119,6 +141,18 @@ class SettingsCoordinator(DataUpdateCoordinator[dict[str, int | None]]):
         elif standby:
             self._read_at = began
         return values
+
+    async def _read(self, key: str, *, retry: bool) -> int:
+        try:
+            return await self.device.read_setting(key)
+        except NotFetched:
+            raise  # the module did not take the request: retrying won't help
+        except CommandTimeout:
+            if not retry or not self.device.available:
+                raise
+            self.retried_reads += 1
+            await asyncio.sleep(RETRY_PAUSE_SECONDS)
+            return await self.device.read_setting(key)
 
     async def async_write(self, key: str, value: int) -> None:
         """Write a setting; aioecam confirms it by reading it back."""
